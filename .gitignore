@@ -21,6 +21,8 @@ Thumbs.db
 # Model artifacts (可选)
 artifacts/model/*.pt
 artifacts/embeddings/*.npy
+artifacts/embeddings/*.parquet
+artifacts/training/
 artifacts/player_profile/
 
 # VSCode

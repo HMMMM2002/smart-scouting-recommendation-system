@@ -1,33 +1,74 @@
+import argparse
 import os
+
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset, random_split
 
-from config import (
-    FEATURE_COLS,
-    LATENT_DIM,
-    HIDDEN_DIM,
-    MODEL_PATH,
-    EMBEDDING_TABLE_PATH,
-    EMBEDDING_NPY_PATH,
-    EPOCHS,
-    PATIENCE,
-    LEARNING_RATE
-)
-
-from data_loader import load_local_features
 from autoencoder import PlayerAutoEncoder
+from config import (
+    DEFAULT_FEATURE_SOURCE_MODE,
+    EPOCHS,
+    FEATURE_COLS,
+    HIDDEN_DIM,
+    LATENT_DIM,
+    LEARNING_RATE,
+    MODEL_PATH,
+    PATIENCE,
+    PROCESSED_FEATURES_PATH,
+    TRAIN_BQ_FEATURE_TABLE,
+    TRAIN_BQ_PROJECT,
+)
+from data_loader import load_features
 
-LATENT_DIM = 6
-HIDDEN_DIM = 16
 
-FEATURE_COLS = [
-    'shots_p90', 'xg_p90', 'key_passes_p90', 'pass_accuracy',
-    'carries_p90', 'dribble_success_rate', 'interceptions_p90',
-    'duel_win_rate', 'recoveries_p90', 'mean_x', 'mean_y', 'activity_spread'
-]
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Train player autoencoder from local parquet or BigQuery features."
+    )
+    parser.add_argument(
+        "--source-mode",
+        default=DEFAULT_FEATURE_SOURCE_MODE,
+        choices=["local", "bigquery"],
+        help="Feature source mode for training input.",
+    )
+    parser.add_argument(
+        "--local-path",
+        default=PROCESSED_FEATURES_PATH,
+        help="Local parquet path when source mode is local.",
+    )
+    parser.add_argument(
+        "--bq-project",
+        default=TRAIN_BQ_PROJECT,
+        help="BigQuery project ID when source mode is bigquery.",
+    )
+    parser.add_argument(
+        "--bq-table",
+        default=TRAIN_BQ_FEATURE_TABLE,
+        help="BigQuery table name when source mode is bigquery.",
+    )
+    parser.add_argument(
+        "--bq-limit",
+        type=int,
+        default=None,
+        help="Optional row limit for BigQuery feature loading.",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=64,
+        help="Training batch size.",
+    )
+    parser.add_argument(
+        "--val-ratio",
+        type=float,
+        default=0.2,
+        help="Validation split ratio.",
+    )
+    return parser.parse_args()
 
 
 def prepare_dataloaders(df, batch_size=64, val_ratio=0.2):
@@ -66,6 +107,8 @@ def train_autoencoder(
 
     model.to(device)
 
+    os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
+
     for epoch in range(epochs):
         model.train()
         running_train_loss = 0.0
@@ -101,7 +144,7 @@ def train_autoencoder(
         val_losses.append(epoch_val_loss)
 
         print(
-            f"Epoch [{epoch+1}/{epochs}] "
+            f"Epoch [{epoch + 1}/{epochs}] "
             f"Train Loss: {epoch_train_loss:.6f} | "
             f"Val Loss: {epoch_val_loss:.6f}"
         )
@@ -109,14 +152,12 @@ def train_autoencoder(
         if epoch_val_loss < best_val_loss:
             best_val_loss = epoch_val_loss
             patience_counter = 0
-
             torch.save(model.state_dict(), MODEL_PATH)
-
         else:
             patience_counter += 1
 
         if patience_counter >= PATIENCE:
-            print(f"Early stopping triggered after {epoch+1} epochs")
+            print(f"Early stopping triggered after {epoch + 1} epochs")
             break
 
     return train_losses, val_losses
@@ -138,30 +179,94 @@ def save_embedding_artifacts(df, embeddings, latent_dim):
 
     np.save(f"artifacts/embeddings/player_embeddings_{latent_dim}d.npy", embeddings)
 
-    embedding_df = df[['player_key', 'player_name', 'position_group']].copy()
+    embedding_df = df[["player_key", "player_name", "position_group"]].copy()
 
     for i in range(embeddings.shape[1]):
-        embedding_df[f'embedding_{i+1}'] = embeddings[:, i]
+        embedding_df[f"embedding_{i + 1}"] = embeddings[:, i]
 
     embedding_df.to_parquet(
         f"artifacts/embeddings/player_embedding_table_{latent_dim}d.parquet",
         index=False
     )
 
-    print(f"✅ Saved embeddings to artifacts/embeddings/ ({latent_dim}d)")
+    print(f"Saved embeddings to artifacts/embeddings/ ({latent_dim}d)")
+
+
+def save_training_history(train_losses, val_losses):
+    os.makedirs("artifacts/training", exist_ok=True)
+
+    history_df = pd.DataFrame(
+        {
+            "epoch": list(range(1, len(train_losses) + 1)),
+            "train_loss": train_losses,
+            "val_loss": val_losses,
+        }
+    )
+    history_csv_path = f"artifacts/training/autoencoder_loss_history_{LATENT_DIM}d.csv"
+    history_df.to_csv(history_csv_path, index=False)
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=history_df["epoch"],
+            y=history_df["train_loss"],
+            mode="lines+markers",
+            name="Train Loss",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=history_df["epoch"],
+            y=history_df["val_loss"],
+            mode="lines+markers",
+            name="Validation Loss",
+        )
+    )
+    fig.update_layout(
+        title=f"Autoencoder Training History ({LATENT_DIM}d)",
+        xaxis_title="Epoch",
+        yaxis_title="Loss",
+        hovermode="x unified",
+    )
+
+    history_html_path = f"artifacts/training/autoencoder_loss_history_{LATENT_DIM}d.html"
+    fig.write_html(history_html_path, include_plotlyjs="cdn")
+
+    print(f"Saved training history to {history_csv_path}")
+    print(f"Saved training curve to {history_html_path}")
+
+
+def validate_training_columns(df: pd.DataFrame):
+    required_columns = ["player_key", "player_name", "position_group", *FEATURE_COLS]
+    missing_columns = [column for column in required_columns if column not in df.columns]
+    if missing_columns:
+        raise ValueError(f"Missing required training columns: {', '.join(missing_columns)}")
 
 
 def main():
-    df = load_local_features()
-    print("✅ Data loaded:", df.shape)
+    args = parse_args()
 
-    train_loader, val_loader, tensor_x = prepare_dataloaders(df)
+    df = load_features(
+        source_mode=args.source_mode,
+        local_path=args.local_path,
+        bq_project=args.bq_project,
+        bq_table=args.bq_table,
+        bq_limit=args.bq_limit,
+    )
+    validate_training_columns(df)
 
-    input_dim = len(FEATURE_COLS)
+    print(f"Data loaded from {args.source_mode}: {df.shape}")
+
+    train_loader, val_loader, tensor_x = prepare_dataloaders(
+        df=df,
+        batch_size=args.batch_size,
+        val_ratio=args.val_ratio,
+    )
+
     model = PlayerAutoEncoder(
-        input_dim=input_dim,
+        input_dim=len(FEATURE_COLS),
         hidden_dim=HIDDEN_DIM,
-        latent_dim=LATENT_DIM
+        latent_dim=LATENT_DIM,
     )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -173,7 +278,7 @@ def main():
         val_loader=val_loader,
         epochs=EPOCHS,
         lr=LEARNING_RATE,
-        device=device
+        device=device,
     )
 
     model.load_state_dict(torch.load(MODEL_PATH, map_location=device))
@@ -182,8 +287,12 @@ def main():
     print("Embedding shape:", embeddings.shape)
 
     save_embedding_artifacts(df, embeddings, LATENT_DIM)
+    save_training_history(train_losses, val_losses)
 
-    print("✅ Training complete.")
+    if train_losses and val_losses:
+        print(f"Best validation loss: {min(val_losses):.6f}")
+
+    print("Training complete.")
 
 
 if __name__ == "__main__":

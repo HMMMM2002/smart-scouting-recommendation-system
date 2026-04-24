@@ -10,6 +10,14 @@ from plotly.subplots import make_subplots
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "src")))
 
+from player_profile_repository import (
+    get_bigquery_config,
+    load_market_value_history_bq,
+    load_player_heatmap_bq,
+    load_player_options_bq,
+    load_player_profile_bq,
+)
+
 
 PAGE_TITLE = "Player Profile Dashboard"
 LOCAL_DATA_DIR = "artifacts/player_profile"
@@ -61,6 +69,10 @@ def get_data_source_config() -> dict:
         "local_dir": get_setting("PLAYER_PROFILE_LOCAL_DIR", LOCAL_DATA_DIR) or LOCAL_DATA_DIR,
         "gcs_bucket": get_setting("PLAYER_PROFILE_GCS_BUCKET"),
         "gcs_prefix": (get_setting("PLAYER_PROFILE_GCS_PREFIX", "") or "").strip("/"),
+        "bq_project": get_setting("PLAYER_PROFILE_BQ_PROJECT", get_setting("GOOGLE_CLOUD_PROJECT", "big-data-488609")),
+        "bq_player_profile_table": get_setting("PLAYER_PROFILE_BQ_TABLE_PROFILE", "feature.player_profile"),
+        "bq_market_value_history_table": get_setting("PLAYER_PROFILE_BQ_TABLE_VALUE_HISTORY", "generaldata.market_value_history"),
+        "bq_player_heatmap_table": get_setting("PLAYER_PROFILE_BQ_TABLE_HEATMAP", "feature.player_heatmap"),
     }
 
 
@@ -72,6 +84,8 @@ def get_storage_options() -> dict | None:
 
 
 def build_table_path(table_name: str, config: dict) -> str:
+    if config["mode"] == "bigquery":
+        raise ValueError("BigQuery mode does not use parquet file paths.")
     if config["mode"] == "gcs":
         bucket = config["gcs_bucket"]
         if not bucket:
@@ -92,6 +106,20 @@ def load_table(table_name: str, config: dict) -> pd.DataFrame:
     table_path = build_table_path(table_name, config)
     storage_options = get_storage_options() if config["mode"] == "gcs" else None
     return pd.read_parquet(table_path, storage_options=storage_options)
+
+
+@st.cache_data(show_spinner=False)
+def load_player_options_bigquery(config: dict) -> pd.DataFrame:
+    return load_player_options_bq(get_bigquery_config(config))
+
+
+@st.cache_data(show_spinner=False)
+def load_bigquery_player_bundle(player_key: str, config: dict) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    bq_config = get_bigquery_config(config)
+    profile_df = load_player_profile_bq(player_key, bq_config)
+    value_history_df = load_market_value_history_bq(player_key, bq_config)
+    heatmap_df = load_player_heatmap_bq(player_key, bq_config)
+    return profile_df, value_history_df, heatmap_df
 
 
 def normalize_text(value) -> str:
@@ -347,7 +375,11 @@ def show_data_source_help(config: dict):
     with st.sidebar:
         st.subheader("Data Source")
         st.caption(f"Current mode: `{config['mode']}`")
-        if config["mode"] == "local":
+        if config["mode"] == "bigquery":
+            st.code(f"{config['bq_project']}.{config['bq_player_profile_table']}")
+            st.code(f"{config['bq_project']}.{config['bq_market_value_history_table']}")
+            st.code(f"{config['bq_project']}.{config['bq_player_heatmap_table']}")
+        elif config["mode"] == "local":
             st.code(f"{config['local_dir']}/player_profile.parquet")
             st.code(f"{config['local_dir']}/market_value_history.parquet")
             st.code(f"{config['local_dir']}/player_heatmap.parquet")
@@ -359,10 +391,14 @@ def show_data_source_help(config: dict):
         st.markdown(
             """
             Set these env vars or Streamlit secrets to switch data source:
-            - `PLAYER_PROFILE_DATA_MODE=local|gcs`
+            - `PLAYER_PROFILE_DATA_MODE=local|gcs|bigquery`
             - `PLAYER_PROFILE_LOCAL_DIR=artifacts/player_profile`
             - `PLAYER_PROFILE_GCS_BUCKET=<your-bucket>`
             - `PLAYER_PROFILE_GCS_PREFIX=<optional-prefix>`
+            - `PLAYER_PROFILE_BQ_PROJECT=<your-project>`
+            - `PLAYER_PROFILE_BQ_TABLE_PROFILE=feature.player_profile`
+            - `PLAYER_PROFILE_BQ_TABLE_VALUE_HISTORY=generaldata.market_value_history`
+            - `PLAYER_PROFILE_BQ_TABLE_HEATMAP=feature.player_heatmap`
             - `GOOGLE_APPLICATION_CREDENTIALS=<service-account-json>`
             """
         )
@@ -494,87 +530,155 @@ def main():
     config = get_data_source_config()
     show_data_source_help(config)
 
-    try:
-        profile_df = load_table("player_profile", config)
-        value_history_df = load_table("market_value_history", config)
-        heatmap_df = load_table("player_heatmap", config)
-    except Exception as exc:
-        st.error("Unable to load player profile data.")
-        st.exception(exc)
-        st.markdown(
-            """
-            To develop locally first, prepare these parquet files:
-            - `artifacts/player_profile/player_profile.parquet`
-            - `artifacts/player_profile/market_value_history.parquet`
-            - `artifacts/player_profile/player_heatmap.parquet`
+    if config["mode"] == "bigquery":
+        try:
+            player_options = load_player_options_bigquery(config)
+        except Exception as exc:
+            st.error("Unable to load player options from BigQuery.")
+            st.exception(exc)
+            return
+    else:
+        try:
+            profile_df = load_table("player_profile", config)
+            value_history_df = load_table("market_value_history", config)
+            heatmap_df = load_table("player_heatmap", config)
+        except Exception as exc:
+            st.error("Unable to load player profile data.")
+            st.exception(exc)
+            st.markdown(
+                """
+                To develop locally first, prepare these parquet files:
+                - `artifacts/player_profile/player_profile.parquet`
+                - `artifacts/player_profile/market_value_history.parquet`
+                - `artifacts/player_profile/player_heatmap.parquet`
 
-            Or configure GCS access with the sidebar variables.
-            """
+                Or configure GCS / BigQuery access with the sidebar variables.
+                """
+            )
+            return
+
+    if config["mode"] != "bigquery":
+        validate_required_columns(
+            profile_df,
+            [
+                "player_key",
+                "player_name",
+                "position",
+                "age",
+                "height",
+                "preferred_foot",
+                "birth_country",
+                "citizenship",
+                "current_club",
+                "career_stage",
+            ],
+            REQUIRED_TABLES["player_profile"],
         )
-        return
+        validate_required_columns(
+            value_history_df,
+            [
+                "player_key",
+                "date",
+                "market_value",
+                "club_name",
+                "age",
+            ],
+            REQUIRED_TABLES["market_value_history"],
+        )
+        validate_required_columns(
+            heatmap_df,
+            [
+                "player_key",
+                "event_type_group",
+                "grid_x",
+                "grid_y",
+                "event_count",
+                "event_weight",
+            ],
+            REQUIRED_TABLES["player_heatmap"],
+        )
 
-    validate_required_columns(
-        profile_df,
-        [
-            "player_key",
-            "player_name",
-            "position",
-            "age",
-            "height",
-            "preferred_foot",
-            "birth_country",
-            "citizenship",
-            "current_club",
-            "career_stage",
-        ],
-        REQUIRED_TABLES["player_profile"],
-    )
-    validate_required_columns(
-        value_history_df,
-        [
-            "player_key",
-            "date",
-            "market_value",
-            "club_name",
-            "age",
-        ],
-        REQUIRED_TABLES["market_value_history"],
-    )
-    validate_required_columns(
-        heatmap_df,
-        [
-            "player_key",
-            "event_type_group",
-            "grid_x",
-            "grid_y",
-            "event_count",
-            "event_weight",
-        ],
-        REQUIRED_TABLES["player_heatmap"],
-    )
+        profile_df = profile_df.copy()
+        value_history_df = value_history_df.copy()
+        heatmap_df = heatmap_df.copy()
 
-    profile_df = profile_df.copy()
-    value_history_df = value_history_df.copy()
-    heatmap_df = heatmap_df.copy()
+        profile_df["player_key"] = profile_df["player_key"].astype(str)
+        value_history_df["player_key"] = value_history_df["player_key"].astype(str)
+        heatmap_df["player_key"] = heatmap_df["player_key"].astype(str)
 
-    profile_df["player_key"] = profile_df["player_key"].astype(str)
-    value_history_df["player_key"] = value_history_df["player_key"].astype(str)
-    heatmap_df["player_key"] = heatmap_df["player_key"].astype(str)
+        player_options = (
+            profile_df[["player_key", "player_name", "current_club"]]
+            .drop_duplicates()
+            .sort_values(["player_name", "current_club"])
+        )
 
-    player_options = (
-        profile_df[["player_key", "player_name", "current_club"]]
-        .drop_duplicates()
-        .sort_values(["player_name", "current_club"])
-    )
+    player_options = player_options.copy()
+    player_options["player_key"] = player_options["player_key"].astype(str)
     player_options["label"] = player_options["player_name"] + " | " + player_options["current_club"].fillna("Unknown Club")
 
     selected_label = st.selectbox("Select Player", player_options["label"].tolist())
     selected_player = player_options[player_options["label"] == selected_label].iloc[0]
     selected_key = selected_player["player_key"]
 
-    profile_row = profile_df[profile_df["player_key"] == selected_key].iloc[0]
-    player_value_history = value_history_df[value_history_df["player_key"] == selected_key].copy()
-    player_heatmap = heatmap_df[heatmap_df["player_key"] == selected_key].copy()
+    if config["mode"] == "bigquery":
+        try:
+            profile_df, player_value_history, player_heatmap = load_bigquery_player_bundle(selected_key, config)
+        except Exception as exc:
+            st.error("Unable to load selected player data from BigQuery.")
+            st.exception(exc)
+            return
+
+        validate_required_columns(
+            profile_df,
+            [
+                "player_key",
+                "player_name",
+                "position",
+                "age",
+                "height",
+                "preferred_foot",
+                "birth_country",
+                "citizenship",
+                "current_club",
+                "career_stage",
+            ],
+            REQUIRED_TABLES["player_profile"],
+        )
+        validate_required_columns(
+            player_value_history,
+            [
+                "player_key",
+                "date",
+                "market_value",
+                "club_name",
+                "age",
+            ],
+            REQUIRED_TABLES["market_value_history"],
+        )
+        validate_required_columns(
+            player_heatmap,
+            [
+                "player_key",
+                "event_type_group",
+                "grid_x",
+                "grid_y",
+                "event_count",
+                "event_weight",
+            ],
+            REQUIRED_TABLES["player_heatmap"],
+        )
+
+        profile_df = profile_df.copy()
+        player_value_history = player_value_history.copy()
+        player_heatmap = player_heatmap.copy()
+        profile_df["player_key"] = profile_df["player_key"].astype(str)
+        player_value_history["player_key"] = player_value_history["player_key"].astype(str)
+        player_heatmap["player_key"] = player_heatmap["player_key"].astype(str)
+        profile_row = profile_df.iloc[0]
+    else:
+        profile_row = profile_df[profile_df["player_key"] == selected_key].iloc[0]
+        player_value_history = value_history_df[value_history_df["player_key"] == selected_key].copy()
+        player_heatmap = heatmap_df[heatmap_df["player_key"] == selected_key].copy()
 
     if player_value_history.empty:
         st.warning("No market value history found for this player.")
